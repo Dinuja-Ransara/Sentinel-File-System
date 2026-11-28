@@ -1,0 +1,36 @@
+# Optional: Render Blueprint (New -> Blueprint). Needs a paid instance because a persistent disk is required to keep data.
+services:
+  - type: web
+    name: sentinel
+    runtime: node
+    plan: starter
+    buildCommand: npm ci --omit=dev
+    startCommand: node server.js
+    healthCheckPath: /api/health
+    disk:
+      name: sentinel-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      - key: NODE_ENV
+        value: production
+      - key: DATA_DIR
+        value: /var/data
+      - key: JWT_SECRET
+        generateValue: true
+      - key: MASTER_KEY        # exactly 64 hex characters; generate yourself and keep a copy offline
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: MAIL_PROVIDER     # brevo or resend
+        sync: false
+      - key: BREVO_API_KEY
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: MAIL_FROM         # e.g. Sentinel <you@example.com>
+        sync: false
