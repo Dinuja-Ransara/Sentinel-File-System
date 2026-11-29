@@ -1,7 +1,7 @@
 require('dotenv').config();
 const express=require('express'),helmet=require('helmet'),rl=require('express-rate-limit'),cookie=require('cookie-parser'),multer=require('multer'),
 bcrypt=require('bcryptjs'),jwt=require('jsonwebtoken'),{DatabaseSync}=require('node:sqlite'),crypto=require('crypto'),fs=require('fs'),path=require('path');
-const {FORMATS,convert}=require('./converters');
+const {FORMATS,convert}=require('./converters'),store=require('./storage'),dbsync=require('./dbsync');
 const prod=process.env.NODE_ENV==='production',D=process.env.DATA_DIR||path.join(__dirname,'data'),FD=path.join(D,'files'),TMP=path.join(D,'tmp');
 [D,FD,TMP].forEach(p=>fs.mkdirSync(p,{recursive:true}));
 // keys: env in prod, auto-generated file in dev
@@ -16,6 +16,8 @@ const PLANS={
 free:{name:'Starter',price:0,quota:5*GB,maxFile:100*MB,links:10,maxHours:168,fit:'Documents, scans and school or side projects.',features:['5 GB encrypted storage','Files up to 100 MB','10 active share links','Links last up to 7 days','Password-protected links','Download limits','Share with specific people by email','Free file converter']},
 plus:{name:'Plus',price:4.99,yearly:49,quota:200*GB,maxFile:1*GB,links:100,maxHours:720,fit:'Freelancers and families: photo libraries, design and work files.',features:['200 GB encrypted storage','Files up to 1 GB','100 active share links','Links last up to 30 days','Everything in Starter']},
 pro:{name:'Pro',price:9.99,yearly:99,quota:1024*GB,maxFile:2*GB,links:1000,maxHours:8760,fit:'Studios and small teams: video, large archives and client delivery.',features:['1 TB encrypted storage','Files up to 2 GB','1,000 active share links','Links last up to 1 year','Everything in Plus','Priority support']}};
+// If a bucket is configured and this server has no database (fresh/wiped disk), restore it first. Never start empty over saved data.
+if(store.enabled&&!fs.existsSync(path.join(D,'sentinel.db'))){const r=require('child_process').spawnSync(process.execPath,[path.join(__dirname,'scripts','restore.js')],{stdio:'inherit',env:process.env});if(r.status!==0){console.error('Refusing to start (see the message above).');process.exit(1)}}
 const db=new DatabaseSync(path.join(D,'sentinel.db'));db.exec('PRAGMA journal_mode=WAL;PRAGMA foreign_keys=ON;');
 db.exec(`CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,email TEXT UNIQUE NOT NULL,name TEXT,hash TEXT NOT NULL,plan TEXT DEFAULT 'free',stripe_customer TEXT,created INTEGER);
 CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,name TEXT,size INTEGER,mime TEXT,iv TEXT,tag TEXT,wkey TEXT,created INTEGER);
@@ -30,7 +32,8 @@ try{db.exec('ALTER TABLE links ADD COLUMN restricted INTEGER DEFAULT 0')}catch{}
 try{db.exec('ALTER TABLE links ADD COLUMN token_enc TEXT')}catch{}
 db.exec(`CREATE TABLE IF NOT EXISTS link_emails(link_id TEXT NOT NULL,email TEXT NOT NULL,PRIMARY KEY(link_id,email));
 CREATE TABLE IF NOT EXISTS otps(id TEXT PRIMARY KEY,link_id TEXT,email TEXT,code_hash TEXT,expires INTEGER,tries INTEGER DEFAULT 0,created INTEGER);
-CREATE TABLE IF NOT EXISTS waitlist(user_id TEXT,plan TEXT,ts INTEGER,PRIMARY KEY(user_id,plan));`);
+CREATE TABLE IF NOT EXISTS waitlist(user_id TEXT,plan TEXT,ts INTEGER,PRIMARY KEY(user_id,plan));
+CREATE TABLE IF NOT EXISTS resets(user_id TEXT,code_hash TEXT,expires INTEGER,tries INTEGER DEFAULT 0,created INTEGER);`);
 if(!BILLING)db.exec("UPDATE users SET plan='free' WHERE plan!='free'"); // reset any leftover demo/test plans
 const uid=()=>crypto.randomUUID(),now=()=>Date.now(),sha=s=>crypto.createHash('sha256').update(s).digest('hex');
 const log=(u,a,d,req,actor)=>{if(actor===undefined){const x=db.prepare('SELECT name,email FROM users WHERE id=?').get(u);actor=x?(x.name||x.email):''}db.prepare('INSERT INTO audit(user_id,action,detail,ip,ts,actor) VALUES(?,?,?,?,?,?)').run(u,a,d||'',req?.ip||'',now(),actor)};
@@ -51,9 +54,10 @@ const BLOCK=/\.(exe|bat|cmd|com|scr|msi|vbs|js|jar|ps1|sh|dll|apk)$/i;
 // AES-256-GCM: per-file random key, wrapped by master key
 const wrap=k=>{const iv=crypto.randomBytes(12),c=crypto.createCipheriv('aes-256-gcm',MASTER,iv),e=Buffer.concat([c.update(k),c.final()]);return Buffer.concat([iv,c.getAuthTag(),e]).toString('base64')};
 const unwrap=s=>{const b=Buffer.from(s,'base64'),d=crypto.createDecipheriv('aes-256-gcm',MASTER,b.subarray(0,12));d.setAuthTag(b.subarray(12,28));return Buffer.concat([d.update(b.subarray(28)),d.final()])};
-function sendFile(f,res){const k=unwrap(f.wkey),d=crypto.createDecipheriv('aes-256-gcm',k,Buffer.from(f.iv,'hex'));d.setAuthTag(Buffer.from(f.tag,'hex'));
+async function sendFile(f,res){try{const k=unwrap(f.wkey),d=crypto.createDecipheriv('aes-256-gcm',k,Buffer.from(f.iv,'hex'));d.setAuthTag(Buffer.from(f.tag,'hex'));
+ const s=await store.read(f.id);
  res.setHeader('Content-Type','application/octet-stream');res.setHeader('Content-Disposition',`attachment; filename*=UTF-8''${encodeURIComponent(f.name)}`);res.setHeader('X-Content-Type-Options','nosniff');
- const s=fs.createReadStream(path.join(FD,f.id));s.on('error',()=>res.destroy());d.on('error',()=>res.destroy());s.pipe(d).pipe(res)}
+ s.on('error',()=>res.destroy());d.on('error',()=>res.destroy());s.pipe(d).pipe(res)}catch(err){console.error('[download] failed: '+err.message);if(!res.headersSent)res.status(500).json({error:'Could not read this file right now. Please try again.'});else res.destroy()}}
 const app=express();app.set('trust proxy',1);
 app.use(helmet({contentSecurityPolicy:{directives:{defaultSrc:["'self'"],scriptSrc:["'self'"],styleSrc:["'self'","'unsafe-inline'"],imgSrc:["'self'","data:"],objectSrc:["'none'"],frameAncestors:["'none'"]}}}));
 app.use(express.json({limit:'50kb'}));app.use(cookie());
@@ -62,52 +66,75 @@ app.use('/api',(q,r,n)=>{r.set('Cache-Control','no-store');n()});
 app.get('/api/health',(q,r)=>r.json({ok:1,version:require('./package.json').version}));
 app.get('/api/config',(q,r)=>r.json({google:!!(process.env.GOOGLE_CLIENT_ID&&process.env.GOOGLE_CLIENT_SECRET),mail:mailOn()}));
 const authLimit=rl({windowMs:15*60000,limit:20,message:{error:'Too many attempts. Try again later.'}});
+const loginLimit=rl({windowMs:15*60000,limit:20,skipSuccessfulRequests:true,message:{error:'Too many failed sign-in attempts. Try again in a few minutes.'}}); // only failures count, so many people on one Wi-Fi can still sign in
+const regLimit=rl({windowMs:60*60000,limit:20,message:{error:'Too many accounts created from this network. Try again later.'}});
 const pubLimit=rl({windowMs:15*60000,limit:20,skipSuccessfulRequests:true,message:{error:'Too many failed attempts. Try again in a few minutes.'}}); // only failed attempts count, so normal downloads are never blocked
 const IDLE=10*60*1000,ABS=12*3600*1000; // signed out after 10 minutes without activity, or 12 hours in total
 const setSession=(res,u,abs)=>res.cookie('st',jwt.sign({id:u.id,tv:u.tv||0,abs:abs||Date.now()+ABS},JWT,{expiresIn:Math.floor(IDLE/1000)}),{httpOnly:true,sameSite:'strict',secure:prod,maxAge:IDLE});
 const auth=(req,res,next)=>{try{const p=jwt.verify(req.cookies.st,JWT);req.u=db.prepare('SELECT * FROM users WHERE id=?').get(p.id);if(!req.u||(req.u.tv||0)!==(p.tv||0)||(p.abs&&p.abs<Date.now()))throw 0;if(!BILLING||!PLANS[req.u.plan])req.u.plan='free';setSession(res,req.u,p.abs);next()}catch{res.clearCookie('st');res.status(401).json({error:'Not signed in',expired:true})}};
 const pub=u=>({id:u.id,email:u.email,name:u.name,plan:u.plan,since:u.created,google:!!u.google,hasPassword:u.pwset!==0,limits:PLANS[u.plan]});
 const used=id=>db.prepare('SELECT COALESCE(SUM(size),0) s FROM files WHERE user_id=?').get(id).s;
-app.post('/api/auth/register',authLimit,(req,res)=>{const{email,password,name}=req.body||{};
- if(!/^\S+@\S+\.\S+$/.test(email||'')||(password||'').length<10)return res.status(400).json({error:'Valid email and a password of 10+ characters required'});
+app.post('/api/auth/register',regLimit,(req,res)=>{const email=String(req.body?.email||'').trim(),password=req.body?.password,name=String(req.body?.name||'').trim();
+ if(!/^\S+@\S+\.\S+$/.test(email)||typeof password!=='string'||password.length<10)return res.status(400).json({error:'Valid email and a password of 10+ characters required'});
  if(db.prepare('SELECT 1 FROM users WHERE email=?').get(email.toLowerCase()))return res.status(409).json({error:'Email already registered'});
- const u={id:uid(),email:email.toLowerCase(),name:(name||'').slice(0,80),hash:bcrypt.hashSync(password,12),plan:'free',stripe_customer:null,created:now()};
+ const u={id:uid(),email:email.toLowerCase(),name:name.slice(0,80),hash:bcrypt.hashSync(password,12),plan:'free',stripe_customer:null,created:now()};
  db.prepare('INSERT INTO users(id,email,name,hash,plan,stripe_customer,created) VALUES(@id,@email,@name,@hash,@plan,@stripe_customer,@created)').run(u);setSession(res,u);log(u.id,'auth.register','',req);res.json(pub(u))});
-app.post('/api/auth/login',authLimit,(req,res)=>{const{email,password}=req.body||{};const u=db.prepare('SELECT * FROM users WHERE email=?').get(String(email||'').toLowerCase());
+app.post('/api/auth/login',loginLimit,(req,res)=>{const{email,password}=req.body||{};const u=db.prepare('SELECT * FROM users WHERE email=?').get(String(email||'').trim().toLowerCase());
+ if(u&&u.google&&u.pwset===0)return res.status(401).json({error:'This account was created with Google. Click “Continue with Google”, or use “Forgot password” to add a password.'});
  if(!u||!bcrypt.compareSync(String(password||''),u.hash)){return res.status(401).json({error:'Invalid email or password'})}
  setSession(res,u);log(u.id,'auth.login','',req);res.json(pub(u))});
+app.post('/api/auth/forgot',authLimit,async(req,res)=>{const email=String(req.body?.email||'').trim().toLowerCase();
+ if(!mailOn())return res.status(503).json({error:'Password reset needs email to be set up on this server. Please contact the site owner.'});
+ if(!EMAIL_RE.test(email))return res.status(400).json({error:'Enter a valid email address'});
+ const u=db.prepare('SELECT id FROM users WHERE email=?').get(email);
+ if(u&&db.prepare('SELECT COUNT(*) c FROM resets WHERE user_id=? AND created>?').get(u.id,now()-36e5).c<5){
+  const code=String(crypto.randomInt(0,1e6)).padStart(6,'0');db.prepare('UPDATE resets SET expires=0 WHERE user_id=?').run(u.id);
+  db.prepare('INSERT INTO resets(user_id,code_hash,expires,created) VALUES(?,?,?,?)').run(u.id,sha(u.id+':reset:'+code),now()+15*60000,now());
+  await sendMail(email,`Your Sentinel password reset code: ${code}`,wrapMail(`<h2 style="color:#006838;margin:0 0 8px">Reset your password</h2><p style="font-size:32px;letter-spacing:6px;font-weight:700;margin:10px 0">${code}</p><p>Enter this code in Sentinel to choose a new password. It expires in 15 minutes.</p><p style="color:#5d6b63;font-size:13px">If you did not ask for this, ignore this email. Your password has not changed.</p>`),`Your Sentinel password reset code is ${code}. It expires in 15 minutes. If you did not ask for this, ignore this email.`)}
+ res.json({ok:1})}); // same answer whether or not the address has an account
+app.post('/api/auth/reset',authLimit,(req,res)=>{const email=String(req.body?.email||'').trim().toLowerCase(),code=String(req.body?.code||'').replace(/\D/g,''),pw=req.body?.password,bad=()=>res.status(400).json({error:'That code is incorrect or has expired'});
+ if(typeof pw!=='string'||pw.length<10)return res.status(400).json({error:'New password must be at least 10 characters'});
+ const u=db.prepare('SELECT * FROM users WHERE email=?').get(email);if(!u)return bad();
+ const o=db.prepare('SELECT rowid AS rid,* FROM resets WHERE user_id=? AND expires>? ORDER BY created DESC LIMIT 1').get(u.id,now());if(!o||o.tries>=5)return bad();
+ db.prepare('UPDATE resets SET tries=tries+1 WHERE rowid=?').run(o.rid);if(!cmp(o.code_hash,sha(u.id+':reset:'+code)))return bad();
+ db.prepare('UPDATE resets SET expires=0 WHERE user_id=?').run(u.id);
+ db.prepare('UPDATE users SET hash=?,pwset=1,tv=COALESCE(tv,0)+1 WHERE id=?').run(bcrypt.hashSync(pw,12),u.id);log(u.id,'auth.password_reset','',req);
+ const nu=db.prepare('SELECT * FROM users WHERE id=?').get(u.id);setSession(res,nu);res.json(pub(nu))}); // also signs them in; other devices are signed out
 app.post('/api/auth/logout',(req,res)=>{res.clearCookie('st');res.json({ok:1})});
 // Google sign-in (OAuth 2.0 authorization-code flow). Needs GOOGLE_CLIENT_ID + GOOGLE_CLIENT_SECRET; redirect URI = APP_URL + /api/auth/google/callback
 const gBase=req=>baseUrl(req);
 app.get('/api/auth/google',(req,res)=>{const id=process.env.GOOGLE_CLIENT_ID;if(!id||!process.env.GOOGLE_CLIENT_SECRET)return res.redirect('/?auth_error=google_off');
  const state=crypto.randomBytes(16).toString('hex');res.cookie('gs',state,{httpOnly:true,sameSite:'lax',secure:prod,maxAge:600000});
+ console.log('[google] starting sign-in. redirect_uri = '+gBase(req)+'/api/auth/google/callback');
  res.redirect('https://accounts.google.com/o/oauth2/v2/auth?'+new URLSearchParams({client_id:id,redirect_uri:gBase(req)+'/api/auth/google/callback',response_type:'code',scope:'openid email profile',state,prompt:'select_account'}))});
-app.get('/api/auth/google/callback',authLimit,async(req,res)=>{try{const{code,state}=req.query;if(!code||!state||state!==req.cookies.gs)throw new Error('state');res.clearCookie('gs');
- const r=await fetch('https://oauth2.googleapis.com/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({code:String(code),client_id:process.env.GOOGLE_CLIENT_ID,client_secret:process.env.GOOGLE_CLIENT_SECRET,redirect_uri:gBase(req)+'/api/auth/google/callback',grant_type:'authorization_code'})}),t=await r.json();if(!r.ok||!t.access_token)throw new Error('token');
- const p=await(await fetch('https://openidconnect.googleapis.com/v1/userinfo',{headers:{Authorization:'Bearer '+t.access_token}})).json();if(!p.email||p.email_verified!==true)throw new Error('email');
+app.get('/api/auth/google/callback',authLimit,async(req,res)=>{try{const{code,state}=req.query;if(req.query.error)throw new Error('Google returned "'+String(req.query.error).slice(0,60)+'". If this is access_denied: the person cancelled, or their Google account is not listed under Test users while the app is in Testing mode.');if(!code||!state||state!==req.cookies.gs)throw new Error('state check failed: the sign-in cookie was missing or different. Usual causes: the browser blocked cookies, the link was opened in another browser, or the server restarted during sign-in.');res.clearCookie('gs');
+ const r=await fetch('https://oauth2.googleapis.com/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({code:String(code),client_id:process.env.GOOGLE_CLIENT_ID,client_secret:process.env.GOOGLE_CLIENT_SECRET,redirect_uri:gBase(req)+'/api/auth/google/callback',grant_type:'authorization_code'})}),t=await r.json();if(!r.ok||!t.access_token)throw new Error('Google rejected the sign-in code ('+(t.error||r.status)+(t.error_description?': '+String(t.error_description).slice(0,120):'')+'). invalid_client = wrong GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET on this server (check for extra spaces, or an old rotated secret). redirect_uri_mismatch = the address registered in Google Cloud differs from: '+gBase(req)+'/api/auth/google/callback');
+ const p=await(await fetch('https://openidconnect.googleapis.com/v1/userinfo',{headers:{Authorization:'Bearer '+t.access_token}})).json();if(!p.email||p.email_verified!==true)throw new Error('the Google account has no verified email address');
  const email=String(p.email).toLowerCase();let u=db.prepare('SELECT * FROM users WHERE email=?').get(email);
  let note='';
  if(!u){u={id:uid(),email,name:String(p.name||'').slice(0,80),hash:bcrypt.hashSync(crypto.randomBytes(32).toString('hex'),12),plan:'free',stripe_customer:null,created:now()};db.prepare('INSERT INTO users(id,email,name,hash,plan,stripe_customer,created) VALUES(@id,@email,@name,@hash,@plan,@stripe_customer,@created)').run(u);db.prepare('UPDATE users SET google=1,pwset=0 WHERE id=?').run(u.id);u.google=1;log(u.id,'auth.register','google',req)}
  else if(!u.google){ // existing email+password account: Google now proves who owns this email. Disable the old password and end old sessions, so anyone who pre-registered this email loses access.
   db.prepare('UPDATE users SET google=1,pwset=0,hash=?,tv=COALESCE(tv,0)+1 WHERE id=?').run(bcrypt.hashSync(crypto.randomBytes(32).toString('hex'),12),u.id);u=db.prepare('SELECT * FROM users WHERE id=?').get(u.id);log(u.id,'auth.google_linked','',req);note='?notice=google_linked'}
  else log(u.id,'auth.login','google',req);
- setSession(res,u);res.redirect('/'+note)}catch(e){res.redirect('/?auth_error=google_failed')}});
+ setSession(res,u);res.redirect('/'+note)}catch(e){console.error('[google] sign-in failed: '+e.message);res.redirect('/?auth_error=google_failed')}});
 app.get('/api/me',auth,(req,res)=>res.json({...pub(req.u),used:used(req.u.id),plans:PLANS,billing:BILLING,mail:mailOn(),waitlist:db.prepare('SELECT plan FROM waitlist WHERE user_id=?').all(req.u.id).map(r=>r.plan)}));
 const upload=multer({dest:TMP,limits:{fileSize:2*GB}});
 app.get('/api/files',auth,(req,res)=>res.json(db.prepare('SELECT id,name,size,mime,created,starred,trashed FROM files WHERE user_id=? ORDER BY created DESC').all(req.u.id)));
-app.post('/api/files',auth,upload.single('file'),(req,res)=>{const f=req.file,P=PLANS[req.u.plan],rm=()=>f&&fs.rm(f.path,()=>{});
+app.post('/api/files',auth,upload.single('file'),async(req,res)=>{const f=req.file,P=PLANS[req.u.plan],rm=()=>f&&fs.rm(f.path,()=>{});
  if(!f)return res.status(400).json({error:'No file'});
  const name=path.basename(f.originalname).slice(0,200);
  if(BLOCK.test(name)){rm();return res.status(400).json({error:'Executable file types are blocked for safety'})}
  if(f.size>P.maxFile){rm();return res.status(413).json({error:`${P.name} plan allows files up to ${Math.round(P.maxFile/MB)} MB`})}
  if(used(req.u.id)+f.size>P.quota){rm();return res.status(402).json({error:'Storage full. Delete files you no longer need to free up space.'})}
  const id=uid(),key=crypto.randomBytes(32),iv=crypto.randomBytes(12),c=crypto.createCipheriv('aes-256-gcm',key,iv);
- fs.createReadStream(f.path).pipe(c).pipe(fs.createWriteStream(path.join(FD,id))).on('finish',()=>{rm();
-  try{db.prepare('INSERT INTO files(id,user_id,name,size,mime,iv,tag,wkey,created) VALUES(?,?,?,?,?,?,?,?,?)').run(id,req.u.id,name,f.size,f.mimetype,iv.toString('hex'),c.getAuthTag().toString('hex'),wrap(key),now());
-  log(req.u.id,'file.upload',name,req);res.json({id,name,size:f.size})}catch(e){console.error(e.message);fs.rm(path.join(FD,id),()=>{});res.status(500).json({error:'Upload failed'})}}).on('error',()=>{rm();res.status(500).json({error:'Upload failed'})})});
+ try{const src=fs.createReadStream(f.path);src.on('error',err=>c.destroy(err));src.pipe(c);await store.write(id,c);
+  db.prepare('INSERT INTO files(id,user_id,name,size,mime,iv,tag,wkey,created) VALUES(?,?,?,?,?,?,?,?,?)').run(id,req.u.id,name,f.size,f.mimetype,iv.toString('hex'),c.getAuthTag().toString('hex'),wrap(key),now());
+  log(req.u.id,'file.upload',name,req);res.json({id,name,size:f.size})}
+ catch(err){console.error('[upload] failed: '+err.message);store.remove(id);res.status(500).json({error:'Upload failed. Please try again.'})}
+ finally{rm()}});
 const own=(req)=>db.prepare('SELECT * FROM files WHERE id=? AND user_id=?').get(req.params.id,req.u.id);
 app.get('/api/files/:id/download',auth,(req,res)=>{const f=own(req);if(!f)return res.sendStatus(404);log(req.u.id,'file.download',f.name,req);sendFile(f,res)});
-app.delete('/api/files/:id',auth,(req,res)=>{const f=own(req);if(!f)return res.sendStatus(404);db.prepare('DELETE FROM files WHERE id=?').run(f.id);fs.rm(path.join(FD,f.id),()=>{});log(req.u.id,'file.delete',f.name,req);res.json({ok:1})});
+app.delete('/api/files/:id',auth,(req,res)=>{const f=own(req);if(!f)return res.sendStatus(404);db.prepare('DELETE FROM files WHERE id=?').run(f.id);store.remove(f.id);log(req.u.id,'file.delete',f.name,req);res.json({ok:1})});
 // share links
 app.get('/api/links',auth,(req,res)=>res.json(db.prepare("SELECT l.id,f.name,l.expires,l.max_dl,l.dl,l.revoked,l.created,l.restricted,(l.token_enc IS NOT NULL) canCopy,(l.pw_hash IS NOT NULL) pw,(SELECT group_concat(email,',') FROM link_emails e WHERE e.link_id=l.id) emails FROM links l JOIN files f ON f.id=l.file_id WHERE l.user_id=? ORDER BY l.created DESC").all(req.u.id).map(r=>({...r,emails:r.emails?r.emails.split(','):[]}))));
 app.post('/api/links',auth,async(req,res)=>{const{fileId,hours=24,password,maxDownloads}=req.body||{},f=db.prepare('SELECT * FROM files WHERE id=? AND user_id=?').get(fileId,req.u.id),P=PLANS[req.u.plan];
@@ -179,16 +206,16 @@ app.post('/api/me/password',authLimit,auth,(req,res)=>{const{current,next}=req.b
  const tv=(req.u.tv||0)+1;db.prepare('UPDATE users SET hash=?,pwset=1,tv=? WHERE id=?').run(bcrypt.hashSync(String(next),12),tv,req.u.id);setSession(res,{id:req.u.id,tv});
  log(req.u.id,req.u.pwset===0?'auth.password_set':'auth.password','',req);res.json({ok:1})});
 app.delete('/api/me',authLimit,auth,(req,res)=>{if(req.u.google){if(req.body?.confirm!=='DELETE')return res.status(400).json({error:'Type DELETE to confirm'})}else if(!bcrypt.compareSync(String(req.body?.password||''),req.u.hash))return res.status(401).json({error:'Password is incorrect'});
- db.prepare('SELECT id FROM files WHERE user_id=?').all(req.u.id).forEach(f=>fs.rm(path.join(FD,f.id),()=>{}));
+ db.prepare('SELECT id FROM files WHERE user_id=?').all(req.u.id).forEach(f=>store.remove(f.id));
  db.prepare('DELETE FROM links WHERE user_id=?').run(req.u.id);db.prepare('DELETE FROM audit WHERE user_id=?').run(req.u.id);db.prepare('DELETE FROM users WHERE id=?').run(req.u.id);res.clearCookie('st');res.json({ok:1})});
 // converter (nothing is stored)
 const cvUp=multer({dest:TMP,limits:{fileSize:50*MB}});
-const readVault=f=>{const d=crypto.createDecipheriv('aes-256-gcm',unwrap(f.wkey),Buffer.from(f.iv,'hex'));d.setAuthTag(Buffer.from(f.tag,'hex'));return Buffer.concat([d.update(fs.readFileSync(path.join(FD,f.id))),d.final()])};
+const readVault=async f=>{const d=crypto.createDecipheriv('aes-256-gcm',unwrap(f.wkey),Buffer.from(f.iv,'hex'));d.setAuthTag(Buffer.from(f.tag,'hex'));return Buffer.concat([d.update(await store.readBuffer(f.id)),d.final()])};
 let cvChain=Promise.resolve();const cvLock=fn=>{const r=cvChain.then(fn,fn);cvChain=r.catch(()=>{});return r}; // one conversion at a time keeps memory low
 app.get('/api/convert/formats',(q,r)=>r.json(FORMATS));
 app.post('/api/convert',auth,cvUp.single('file'),async(req,res)=>{try{let buf,name;const to=String(req.body.to||'').toLowerCase();
  if(req.file){buf=fs.readFileSync(req.file.path);name=path.basename(req.file.originalname)}
- else{const f=db.prepare('SELECT * FROM files WHERE id=? AND user_id=?').get(req.body.fileId,req.u.id);if(!f)return res.status(400).json({error:'Choose a file first'});buf=readVault(f);name=f.name}
+ else{const f=db.prepare('SELECT * FROM files WHERE id=? AND user_id=?').get(req.body.fileId,req.u.id);if(!f)return res.status(400).json({error:'Choose a file first'});buf=await readVault(f);name=f.name}
  const ext=(name.split('.').pop()||'').toLowerCase(),out=await cvLock(()=>convert(buf,ext,to));
  log(req.u.id,'file.convert',`${name} to ${to}`,req);res.set('Content-Type','application/octet-stream').send(out)}
  catch(e){res.status(400).json({error:'Conversion failed: '+String(e.message).slice(0,140)})}finally{req.file&&fs.rm(req.file.path,()=>{})}});
@@ -197,4 +224,11 @@ app.get('/s/:t',(q,r)=>r.sendFile(path.join(__dirname,'public/index.html')));
 app.use((e,req,res,next)=>{console.error(e.message);res.status(500).json({error:'Server error'})});
 process.on('unhandledRejection',e=>console.error('unhandled:',e));
 setInterval(()=>fs.readdir(TMP,(e,l)=>(l||[]).forEach(f=>fs.stat(path.join(TMP,f),(e2,st)=>st&&Date.now()-st.mtimeMs>36e5&&fs.rm(path.join(TMP,f),()=>{})))),6e5).unref(); // clear abandoned upload temp files
-app.listen(process.env.PORT||3000,()=>console.log('Sentinel running on :'+(process.env.PORT||3000)));
+const sync=dbsync.attach(db,D);
+app.listen(process.env.PORT||3000,()=>{const port=process.env.PORT||3000,base=(process.env.APP_URL||process.env.RENDER_EXTERNAL_URL||'http://localhost:'+port).replace(/\/+$/,'');
+ console.log('Sentinel running on :'+port);
+ store.check().then(w=>console.log('Storage: '+w+(sync.enabled?' (files and database are kept in the bucket)':'')),err=>console.error('Storage: PROBLEM reaching the bucket: '+err.message+'. Uploads will fail until the S3_* settings are fixed.'));
+ if(process.env.GOOGLE_CLIENT_ID&&process.env.GOOGLE_CLIENT_SECRET)console.log('Google sign-in: ON. In Google Cloud, the authorized redirect URI must be exactly: '+base+'/api/auth/google/callback');
+ else console.log('Google sign-in: OFF (add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET). Redirect URI to register in Google Cloud: '+base+'/api/auth/google/callback');
+ console.log('Email (for sharing with specific people): '+(mailOn()?'ON ('+(MAILP()==='console'?'printed to this console':MAILP())+')':'OFF (set MAIL_PROVIDER, an API key and MAIL_FROM)'));
+ if(prod&&!process.env.APP_URL&&!process.env.RENDER_EXTERNAL_URL)console.log('WARNING: APP_URL is not set, so share links and Google sign-in may use the wrong address.')});
