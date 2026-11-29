@@ -11,6 +11,8 @@ The "backend" is one Node.js process (`server.js`) managed by systemd, with all 
 - **Disk space:** `df -h /` and `du -sh /opt/sentinel/data`. Each user can store up to 5 GB, so plan for users x 5 GB at worst.
 
 ## Backups
+- **If you use an S3 bucket** (recommended on Render): your files and an encrypted database copy (`db/latest.enc` plus 24 hourly copies) are already in the bucket. Turn on versioning or lifecycle rules at your bucket provider if you want longer history. Keep `MASTER_KEY` safe; nothing can be decrypted without it. `node scripts/backup.js` explains this instead of creating an archive.
+- **On a server with a normal disk** (no bucket):
 - The nightly cron runs `scripts/backup.js`, which writes `/opt/sentinel/backups/*.tar.gz` (keeps the last 14). A backup holds the encrypted files plus the database.
 - **A backup is useless without `MASTER_KEY`.** It lives only in `.env` and in your own offline copy. Never store it next to the backups.
 - Copy backups off the server, because a server failure would take both. Example with rclone to Cloudflare R2 or Backblaze B2 (both have free tiers):

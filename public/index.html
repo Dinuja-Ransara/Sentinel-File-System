@@ -265,4 +265,18 @@ textarea{width:100%;padding:12px 14px;border-radius:12px;border:1.5px solid var(
  details summary{padding-right:8px}
 }
 @media(max-width:420px){h1{font-size:22px}.cats{grid-template-columns:1fr 1fr}.stats{grid-template-columns:repeat(3,minmax(0,1fr))}.fg{grid-template-columns:1fr!important}}
+
+/* ===== v1.2: phone fixes ===== */
+#toast{opacity:0;pointer-events:none;transition:transform .3s,opacity .25s}#toast.on{opacity:1;pointer-events:auto}
+small svg.ic,.mu svg.ic{display:inline-block;vertical-align:-2px;margin-right:4px}
+@media(max-width:900px){
+ .tb .chips{flex:1 1 100%!important;order:-1;overflow:visible;flex-wrap:wrap!important;padding:2px 0 6px;gap:8px}.rowf .n small{display:block}
+ .tb .chips .cp{flex:none;white-space:nowrap}
+ .tb select{flex:1 1 0;min-width:0}.tb .seg2,.tb .vw{flex:none}
+ #toast{transform:translate(-50%,40px);bottom:96px!important;max-width:calc(100vw - 24px)}#toast.on{transform:translate(-50%,0)}
+ .card.k{flex-direction:column!important;align-items:flex-start!important;gap:12px}.card.k>div{min-width:0;width:100%}.card.k .btn{width:100%}.card.k .av{width:64px!important;height:64px!important;flex:none;align-self:flex-start}
+ .vl,.vl>*{min-width:0;max-width:100%}.vl b,.vl .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ .rowf .n b{overflow:hidden;text-overflow:ellipsis}
+ .dlg{padding-bottom:max(22px,env(safe-area-inset-bottom))!important}
+}
 </style></head><body><div id="root"></div><div id="toast"></div><div id="tray" hidden></div><div id="dz" hidden><div><svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="#E6F6EA" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V5m-4.5 4.5L12 5l4.5 4.5M5 19h14"/></svg>Drop to upload securely</div></div><script src="/app.js"></script></body></html>

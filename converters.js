@@ -55,9 +55,10 @@ async function textPdf(text) {
 }
 
 // ---- images ----
-const px = (b, ext) => sharp(b, { limitInputPixels: 60e6, failOn: 'error', density: ext === 'svg' ? 192 : undefined });
+const px = (b, ext) => sharp(b, { limitInputPixels: 40e6, failOn: 'error', density: ext === 'svg' ? 192 : undefined });
 async function imageTo(buf, ext, to) {
   let b = buf;
+  if ((ext === 'heic' || ext === 'heif') && buf.length > 30 * MB) throw new Error('HEIC files over 30 MB are not supported here');
   if (ext === 'heic' || ext === 'heif') b = Buffer.from(await require('heic-convert')({ buffer: buf, format: 'PNG' }));
   if (ext === 'svg') checkSvg(buf);
   if (to === 'pdf') {
@@ -186,6 +187,7 @@ async function convert(buf, ext, to) {
   try { return await convertInner(buf, ext, to); }
   catch (e) {
     const x = String(ext).toLowerCase();
+    if (e && /pixel limit/i.test(String(e.message))) throw new Error('This image is too large to convert here (over 40 megapixels)');
     if (e instanceof SyntaxError) throw new Error('This file is not valid ' + x.toUpperCase());
     if (e && (e.name === 'YAMLParseError' || e.name === 'YAMLWarning')) throw new Error('This file is not valid YAML');
     throw e;

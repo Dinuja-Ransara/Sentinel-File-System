@@ -4,4 +4,3 @@ data/
 backups/
 *.log
 .DS_Store
-client_secret*.json

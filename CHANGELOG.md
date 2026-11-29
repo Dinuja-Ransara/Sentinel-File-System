@@ -1,4 +1,10 @@
 # Changelog
+## 1.2.0
+- **Accounts and files now survive restarts on Render's free tier**: files and an encrypted copy of the database are kept in an S3-compatible bucket and restored automatically. Startup refuses to run (instead of starting empty) if the bucket is unreachable or MASTER_KEY is wrong.
+- Forgot password: 6-digit code by email, signs you in, signs out other devices
+- Sign-in fixes: trailing spaces and capital letters in email no longer break login; clear message when an account was created with Google; browsers can remember and autofill credentials; last email is pre-filled
+- Phone layout fixes: filter chips, account card, link cards, converter list, hidden message no longer peeks in
+- More failure logging for Google sign-in
 ## 1.1.0
 - Mobile layout: slide-out menu, upload button, every page fits phone screens
 - Automatic sign-out after 10 minutes of inactivity (warning at 9 minutes; 12-hour absolute limit)
